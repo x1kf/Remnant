@@ -1,0 +1,2522 @@
+local STATE = getgenv().STATE
+if not STATE then
+    local fallbackCleanup = {}
+    STATE = {
+        alive = function()
+            return true
+        end,
+        onCleanup = function(fn)
+            table.insert(fallbackCleanup, fn)
+        end,
+        connect = function(sig, fn)
+            local c = sig:Connect(fn)
+            table.insert(fallbackCleanup, function()
+                c:Disconnect()
+            end)
+            return c
+        end,
+    }
+end
+
+local RUN_GEN = (tonumber(getgenv().REMNANT_RUN_GEN) or 0) + 1
+getgenv().REMNANT_RUN_GEN = RUN_GEN
+local function isCurrentRun()
+    return getgenv().REMNANT_RUN_GEN == RUN_GEN
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local CollectionService = game:GetService("CollectionService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LP = Players.LocalPlayer
+while not LP do
+    task.wait(0.2)
+    LP = Players.LocalPlayer
+end
+
+pcall(cleardrawcache)
+
+local DEFAULTS = {
+    autoParry = true,
+    autoFarm = false,
+    autoSell = false,
+    autoSellMin = 10,
+    weightless = true,
+    fov = 175,
+    range = 12,
+    reactionMs = 0,
+    holdExtraMs = 150,
+    requireFacing = false,
+    useCharFacing = true,
+    faceAttacker = true,
+    autoCounter = true,
+    showCone = true,
+    showAttacks = false,
+    showKeybinds = true,
+    espPlayers = true,
+    espBots = true,
+    espItems = false,
+    espItemNames = false,
+    espZombies = false,
+    espStatus = true,
+    espFill = 10,
+    espDist = 250,
+    noFallStun = false,
+    fastDraw = true,
+    drawSpeedMult = 2.0,
+    skinOverride = "None",
+}
+local cfg = getgenv().REMNANT_CFG
+if type(cfg) ~= "table" then
+    cfg = {}
+    getgenv().REMNANT_CFG = cfg
+end
+for k, v in pairs(DEFAULTS) do
+    if cfg[k] == nil then
+        cfg[k] = v
+    end
+end
+
+cfg.esp = false
+
+cfg.showCone = true
+cfg.useCharFacing = true
+cfg.showAttacks = false
+cfg.requireFacing = false
+cfg.faceAttacker = true
+
+do
+    local cs = ReplicatedStorage:FindFirstChild("CombatSystem")
+    local mod = cs and cs:FindFirstChild("MovementRules")
+    if mod then
+        local ok, movementRules = pcall(require, mod)
+        if ok and type(movementRules) == "table" and type(movementRules.Speed) == "function" then
+            local orig = getgenv().REMNANT_ORIG_MR_SPEED
+            if type(orig) ~= "function" then
+                orig = movementRules.Speed
+                getgenv().REMNANT_ORIG_MR_SPEED = orig
+            end
+            movementRules.Speed = function(base, opts)
+                if cfg.weightless and type(opts) == "table" and (tonumber(opts.fragmentCount) or 0) > 0 then
+                    opts = table.clone(opts)
+                    opts.fragmentCount = 0
+                    opts.exhaustionPenalty = 0
+                    opts.exhaustionPercent = 0
+                end
+                return orig(base, opts)
+            end
+        end
+    end
+end
+
+local FallRules = nil
+do
+    local cs = ReplicatedStorage:FindFirstChild("CombatSystem")
+    local mod = cs and cs:FindFirstChild("FallRules")
+    if mod then
+        local ok, m = pcall(require, mod)
+        if ok and type(m) == "table" then
+            FallRules = m
+        end
+    end
+end
+local origIsPlausible = nil
+local function applyFallStunSetting()
+    if not FallRules then
+        return
+    end
+    if cfg.noFallStun then
+        origIsPlausible = origIsPlausible or FallRules.IsPlausible
+        local ok = pcall(function()
+            FallRules.IsPlausible = function()
+                return false
+            end
+        end)
+        if not ok then
+            FallRules = nil
+            warn("[Kumogahara] FallRules is read-only; no-fall-stun disabled")
+        end
+    elseif origIsPlausible then
+        pcall(function()
+            FallRules.IsPlausible = origIsPlausible
+        end)
+    end
+end
+applyFallStunSetting()
+
+local MAX_EXHAUSTION = 100
+do
+    local cs = ReplicatedStorage:FindFirstChild("CombatSystem")
+    local mod = cs and cs:FindFirstChild("ExhaustionSystem")
+    if mod then
+        local ok, m = pcall(require, mod)
+        if ok and type(m) == "table" and tonumber(m.MAX_EXHAUSTION) then
+            MAX_EXHAUSTION = tonumber(m.MAX_EXHAUSTION)
+        end
+    end
+end
+
+local zombieAttackIds = {}
+do
+    local shared = ReplicatedStorage:FindFirstChild("Shared")
+    local mod = shared and shared:FindFirstChild("HordeConfig")
+    if mod then
+        local ok, m = pcall(require, mod)
+        if ok and type(m) == "table" and m.CohortAnimations then
+            local ca = m.CohortAnimations
+            for _, key in ipairs({ "ShamblerSwipe", "LungerAttack", "HeavySwing" }) do
+                if ca[key] then
+                    zombieAttackIds[tostring(ca[key])] = true
+                end
+            end
+        end
+    end
+end
+
+local function cfgNum(k)
+    return tonumber(cfg[k]) or DEFAULTS[k]
+end
+
+local repo = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/"
+local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
+local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+local Options = Library.Options
+
+local Window = Library:CreateWindow({
+    Title = "Remnant · ",
+    Footer = "777· insert to open menu",
+    NotifySide = "Right",
+    ShowCustomCursor = false,
+    ShowKeybinds = true,
+    ToggleKeybind = Enum.KeyCode.Insert,
+    Font = Enum.Font.SourceSansSemibold,
+})
+Library.ShowToggleFrameInKeybinds = true
+if Library.KeybindFrame then
+    Library.KeybindFrame.Visible = cfg.showKeybinds
+end
+
+do
+    local function sweep(container)
+        for _, c in ipairs(container:GetChildren()) do
+            if c:IsA("ScreenGui") and c.Name == "Obsidian" and c ~= Library.ScreenGui then
+                c:Destroy()
+            end
+        end
+    end
+    pcall(function()
+        sweep(LP:WaitForChild("PlayerGui"))
+    end)
+    pcall(function()
+        local ok, h = pcall(gethui)
+        if ok and h then
+            sweep(h)
+        end
+    end)
+end
+
+local Tabs = {
+    Combat = Window:AddTab("Combat", "swords"),
+    Farm = Window:AddTab("Farm", "package"),
+    Visuals = Window:AddTab("Visuals", "eye"),
+    Status = Window:AddTab("Status", "settings"),
+    Config = Window:AddTab("Config", "cog"),
+}
+
+local function numCb(key)
+    return function(v)
+        cfg[key] = tonumber(v) or DEFAULTS[key]
+    end
+end
+local function boolCb(key)
+    return function(v)
+        cfg[key] = v and true or false
+    end
+end
+
+local ParryBox = Tabs.Combat:AddGroupbox({ Side = "Left", Name = "Auto Parry" })
+local AutoParryToggle = ParryBox:AddToggle("AutoParry", {
+    Text = "Auto Parry (FOV cone)",
+    Default = cfg.autoParry,
+    Tooltip = "Starts blocking the instant an enemy in the cone begins a swing.",
+    Callback = boolCb("autoParry"),
+})
+AutoParryToggle:AddKeyPicker("ParryKeybind", {
+    Default = "X",
+    SyncToggleState = true,
+    Mode = "Toggle",
+    Text = "Auto Parry",
+})
+ParryBox:AddSlider("FovAngle", {
+    Text = "FOV cone angle",
+    Default = cfg.fov,
+    Min = 20,
+    Max = 360,
+    Rounding = 0,
+    Suffix = "°",
+    Callback = numCb("fov"),
+})
+ParryBox:AddSlider("DetectRange", {
+    Text = "Detection range",
+    Default = cfg.range,
+    Min = 3,
+    Max = 30,
+    Rounding = 1,
+    Suffix = " studs",
+    Callback = numCb("range"),
+})
+ParryBox:AddSlider("ReactionMs", {
+    Text = "Block delay",
+    Default = cfg.reactionMs,
+    Min = 0,
+    Max = 150,
+    Rounding = 0,
+    Suffix = " ms",
+    Tooltip = "Usually 0. Raise only if you block but never deflect.",
+    Callback = numCb("reactionMs"),
+})
+ParryBox:AddSlider("HoldExtraMs", {
+    Text = "Extra block hold",
+    Default = cfg.holdExtraMs,
+    Min = 0,
+    Max = 500,
+    Rounding = 0,
+    Suffix = " ms",
+    Tooltip = "Keeps the block up after the hit window ends.",
+    Callback = numCb("holdExtraMs"),
+})
+ParryBox:AddToggle("RequireFacing", {
+    Text = "Require attacker facing me",
+    Default = cfg.requireFacing,
+    Tooltip = "Skips attacks from enemies facing away from you.",
+    Callback = boolCb("requireFacing"),
+})
+ParryBox:AddToggle("UseCharFacing", {
+    Text = "Cone follows character",
+    Default = cfg.useCharFacing,
+    Tooltip = "Off = cone follows camera. On = follows character.",
+    Callback = boolCb("useCharFacing"),
+})
+ParryBox:AddToggle("FaceAttacker", {
+    Text = "Turn toward attacker",
+    Default = cfg.faceAttacker,
+    Tooltip = "Rotates your character toward an attacker outside the block arc. Turn off if it feels too snappy.",
+    Callback = boolCb("faceAttacker"),
+})
+
+local WeaponBox = Tabs.Combat:AddGroupbox({ Side = "Left", Name = "Weapon" })
+WeaponBox:AddToggle("FastDraw", {
+    Text = "Faster draw / sheathe animation",
+    Default = cfg.fastDraw,
+    Callback = boolCb("fastDraw"),
+})
+WeaponBox:AddSlider("DrawSpeed", {
+    Text = "Draw / sheathe speed",
+    Default = cfg.drawSpeedMult,
+    Min = 1,
+    Max = 3,
+    Rounding = 1,
+    Suffix = "x",
+    Callback = numCb("drawSpeedMult"),
+})
+
+local MoreBox = Tabs.Combat:AddGroupbox({ Side = "Right", Name = "Helpers" })
+MoreBox:AddToggle("AutoCounter", {
+    Text = "Auto counter after parry",
+    Default = cfg.autoCounter,
+    Tooltip = "After a successful deflect, drops the block and attacks back.",
+    Callback = boolCb("autoCounter"),
+}):AddKeyPicker("CounterKeybind", {
+    Default = "V",
+    SyncToggleState = true,
+    Mode = "Toggle",
+    Text = "Auto Counter",
+})
+MoreBox:AddDivider()
+MoreBox:AddLabel("Auto Parry starts blocking the moment an enemy swings inside the cone.", true)
+MoreBox:AddLabel("If you get hit before blocking, lower 'Block delay' or raise detection range.", true)
+
+local MoveBox = Tabs.Combat:AddGroupbox({ Side = "Right", Name = "Movement" })
+MoveBox:AddToggle("NoFallStun", {
+    Text = "No fall stun",
+    Default = cfg.noFallStun,
+    Tooltip = "Skips the landing stun after a fall.",
+    Callback = function(v)
+        cfg.noFallStun = v and true or false
+        applyFallStunSetting()
+    end,
+})
+
+local sellNowRequested = false
+
+local FarmBox = Tabs.Farm:AddGroupbox({ Side = "Left", Name = "Auto Farm" })
+FarmBox:AddToggle("AutoFarm", {
+    Text = "Auto farm fragments",
+    Default = cfg.autoFarm,
+    Tooltip = "Pathfinds to fragments and collects them.",
+    Callback = boolCb("autoFarm"),
+}):AddKeyPicker("FarmKeybind", {
+    Default = "N",
+    SyncToggleState = true,
+    Mode = "Toggle",
+    Text = "Auto Farm",
+})
+FarmBox:AddToggle("AutoSell", {
+    Text = "Auto sell fragments (sewer dealer)",
+    Default = cfg.autoSell,
+    Tooltip = "Walks to the Black Market Dealer and cashes out when carrying enough fragments.",
+    Callback = boolCb("autoSell"),
+})
+FarmBox:AddSlider("AutoSellMin", {
+    Text = "Sell when carrying",
+    Default = cfg.autoSellMin,
+    Min = 1,
+    Max = 15,
+    Rounding = 0,
+    Callback = numCb("autoSellMin"),
+})
+FarmBox:AddButton({
+    Text = "Sell fragments now",
+    Func = function()
+        sellNowRequested = true
+    end,
+})
+FarmBox:AddToggle("Weightless", {
+    Text = "Weightless fragments",
+    Default = cfg.weightless,
+    Tooltip = "Ignores fragment carry sprint and exhaustion penalties while holding fragments.",
+    Callback = boolCb("weightless"),
+})
+FarmBox:AddLabel("Collects ScrapFragment. Sell them at the sewer dealer with Cash Out Fragments.", true)
+
+local ConeBox = Tabs.Visuals:AddGroupbox({ Side = "Left", Name = "Floor indicator" })
+ConeBox:AddToggle("ShowCone", {
+    Text = "Draw FOV cone on the floor",
+    Default = cfg.showCone,
+    Callback = boolCb("showCone"),
+})
+ConeBox:AddToggle("ShowAttacks", {
+    Text = "Draw incoming attacks",
+    Default = cfg.showAttacks,
+    Callback = boolCb("showAttacks"),
+})
+ConeBox:AddLabel("Cone = guarded direction\nCyan = idle · Green = armed\nYellow = blocking · Bright green = deflect", true)
+
+local EspBox = Tabs.Visuals:AddGroupbox({ Side = "Right", Name = "Chams ESP" })
+EspBox:AddToggle("EspPlayers", {
+    Text = "Players (green)",
+    Default = cfg.espPlayers,
+    Callback = boolCb("espPlayers"),
+})
+EspBox:AddToggle("EspBots", {
+    Text = "Bots / AI (yellow)",
+    Default = cfg.espBots,
+    Callback = boolCb("espBots"),
+})
+EspBox:AddToggle("EspItems", {
+    Text = "Items (red)",
+    Default = cfg.espItems,
+    Callback = boolCb("espItems"),
+})
+EspBox:AddToggle("EspItemNames", {
+    Text = "Item names",
+    Default = cfg.espItemNames,
+    Callback = boolCb("espItemNames"),
+})
+EspBox:AddToggle("EspZombies", {
+    Text = "Zombies (magenta)",
+    Default = cfg.espZombies,
+    Callback = boolCb("espZombies"),
+})
+EspBox:AddToggle("EspStatus", {
+    Text = "Opponent block status",
+    Default = cfg.espStatus,
+    Tooltip = "Shows BLOCK / GUARD BROKEN above opponents.",
+    Callback = boolCb("espStatus"),
+})
+EspBox:AddSlider("EspFill", {
+    Text = "Fill opacity",
+    Default = cfg.espFill,
+    Min = 0,
+    Max = 100,
+    Rounding = 0,
+    Suffix = "%",
+    Callback = numCb("espFill"),
+})
+EspBox:AddSlider("EspDist", {
+    Text = "Player / bot range",
+    Default = cfg.espDist,
+    Min = 20,
+    Max = 500,
+    Rounding = 0,
+    Suffix = " studs",
+    Callback = numCb("espDist"),
+})
+EspBox:AddLabel("Players green, bots yellow, items red, zombies magenta.", true)
+
+local skinByWeapon = {}
+local skinWeaponNames = {}
+do
+    local weapons = ReplicatedStorage:FindFirstChild("Weapons")
+    local skinsFolder = weapons and weapons:FindFirstChild("Skins")
+    if skinsFolder then
+        for _, weaponFolder in ipairs(skinsFolder:GetChildren()) do
+            local list = { "None" }
+            for _, skinModel in ipairs(weaponFolder:GetChildren()) do
+                list[#list + 1] = skinModel.Name:gsub("Rig$", "")
+            end
+            table.sort(list, function(a, b)
+                if a == "None" then
+                    return true
+                end
+                if b == "None" then
+                    return false
+                end
+                return a < b
+            end)
+            if #list > 1 then
+                skinByWeapon[weaponFolder.Name] = list
+                skinWeaponNames[#skinWeaponNames + 1] = weaponFolder.Name
+            end
+        end
+    end
+    table.sort(skinWeaponNames)
+end
+local selectedWeapon, selectedSkin = (cfg.skinOverride or ""):match("^(.-)%s*|%s*(.+)$")
+if not selectedWeapon or not skinByWeapon[selectedWeapon] then
+    selectedWeapon = skinWeaponNames[1] or "None"
+    selectedSkin = nil
+end
+local weaponDefault = 1
+for i, v in ipairs(skinWeaponNames) do
+    if v == selectedWeapon then
+        weaponDefault = i
+        break
+    end
+end
+local currentSkinList = skinByWeapon[selectedWeapon] or { "None" }
+local skinDefault = 1
+for i, v in ipairs(currentSkinList) do
+    if v == selectedSkin then
+        skinDefault = i
+        break
+    end
+end
+local SkinBox = Tabs.Visuals:AddGroupbox({ Side = "Right", Name = "Skins" })
+local SkinDropdown = nil
+SkinBox:AddDropdown("SkinWeapon", {
+    Values = skinWeaponNames,
+    Default = weaponDefault,
+    Text = "Weapon",
+    Searchable = true,
+    Callback = function(v)
+        selectedWeapon = v
+        local list = skinByWeapon[v] or { "None" }
+        if SkinDropdown then
+            SkinDropdown:SetValues(list)
+            SkinDropdown:SetValue(list[1])
+        end
+        cfg.skinOverride = v .. " | " .. list[1]
+    end,
+})
+SkinDropdown = SkinBox:AddDropdown("SkinName", {
+    Values = currentSkinList,
+    Default = skinDefault,
+    Text = "Skin",
+    Searchable = true,
+    Tooltip = "Any skin, including locked ones. Cosmetic only.",
+    Callback = function(v)
+        if v then
+            cfg.skinOverride = selectedWeapon .. " | " .. v
+        end
+    end,
+})
+
+local StatusBox = Tabs.Status:AddGroupbox({ Side = "Left", Name = "Live status" })
+StatusBox:AddLabel("loading...", true, "StatusLabel")
+local HelpBox = Tabs.Status:AddGroupbox({ Side = "Right", Name = "Controls" })
+HelpBox:AddLabel("Insert = toggle window\nBlock key stays yours: auto parry only presses block during a swing.", true)
+HelpBox:AddButton({
+    Text = "Reset counters",
+    Func = function()
+        local s = getgenv().REMNANT_STATS
+        if s then
+            s.parries = 0
+            s.blocks = 0
+            s.swings = 0
+            s.inCone = 0
+            s.attempts = 0
+            s.counters = 0
+        end
+    end,
+})
+
+local KeyBox = Tabs.Config:AddGroupbox({ Side = "Left", Name = "Keybinds" })
+KeyBox:AddLabel("Menu"):AddKeyPicker("MenuKeybind", {
+    Default = "Insert",
+    NoUI = true,
+    Text = "Menu keybind",
+})
+Library.ToggleKeybind = Options.MenuKeybind
+
+KeyBox:AddToggle("ShowKeybindOverlay", {
+    Text = "Show keybind overlay",
+    Default = cfg.showKeybinds,
+    Callback = function(v)
+        cfg.showKeybinds = v and true or false
+        if Library.KeybindFrame then
+            Library.KeybindFrame.Visible = cfg.showKeybinds
+        end
+    end,
+})
+
+KeyBox:AddButton({
+    Text = "Save Config",
+    Func = function()
+        local name = Options.SaveManager_ConfigList and Options.SaveManager_ConfigList.Value
+        if not name or name == "" then
+            name = "default"
+        end
+        local ok, err = SaveManager:Save(name)
+        if ok then
+            Library:Notify("Saved config: " .. tostring(name), 3)
+        else
+            Library:Notify("Save failed: " .. tostring(err), 4)
+        end
+    end,
+})
+
+SaveManager:SetLibrary(Library)
+SaveManager:SetFolder("Kumogahara777")
+SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
+SaveManager:BuildConfigSection(Tabs.Config)
+SaveManager:LoadAutoloadConfig()
+
+local CombatRemotes = ReplicatedStorage:WaitForChild("CombatRemotes")
+local function getRemote(name)
+    return CombatRemotes:FindFirstChild(name)
+end
+local SwingStarted = getRemote("AttackSwingStarted")
+local DeflectSuccess = getRemote("DeflectSuccess")
+local BlockImpact = getRemote("BlockImpact")
+local EnemyExhaustion = getRemote("EnemyExhaustionChanged")
+
+local Controllers = LP:WaitForChild("PlayerScripts"):WaitForChild("Controllers")
+local WC = require(Controllers:WaitForChild("WeaponController"))
+local AIRegistry = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("AICharacterRegistry"))
+pcall(AIRegistry.InitializeClient)
+
+local okMC, MovementController = pcall(require, Controllers:WaitForChild("MovementController"))
+local okFVC, FragmentVisual = pcall(require, Controllers:WaitForChild("FragmentVisualController"))
+local okTC, TeleportController = pcall(require, Controllers:WaitForChild("TeleportController"))
+local okTCfg, TeleportConfig = pcall(function()
+    return require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("TeleportConfig"))
+end)
+local PathfindingService = game:GetService("PathfindingService")
+
+local TimingCache = nil
+do
+    local shared = ReplicatedStorage:FindFirstChild("Shared")
+    local mod = shared and shared:FindFirstChild("AnimationTimingCache")
+    if mod then
+        local ok, m = pcall(require, mod)
+        if ok and type(m) == "table" then
+            TimingCache = m
+        end
+    end
+end
+
+local weaponMeta = nil
+local weaponAnimMap = nil
+local function loadWeaponData()
+    if weaponMeta then
+        return
+    end
+    weaponMeta = {}
+    weaponAnimMap = {}
+    local wd = ReplicatedStorage:FindFirstChild("WeaponData")
+    if not wd then
+        return
+    end
+    for _, mod in ipairs(wd:GetChildren()) do
+        local ok, t = pcall(require, mod)
+        if ok and type(t) == "table" then
+            local ranged = mod.Name:lower():find("ranged") ~= nil
+            for _, w in pairs(t) do
+                if type(w) == "table" and type(w.Name) == "string" then
+                    local skins = {}
+                    if type(w.Skins) == "table" then
+                        for skinName in pairs(w.Skins) do
+                            skins[#skins + 1] = tostring(skinName)
+                        end
+                        table.sort(skins)
+                    end
+                    weaponMeta[w.Name] = {
+                        range = tonumber(w.Range) or 8,
+                        ranged = ranged,
+                        skins = skins,
+                    }
+                    if type(w.Animations) == "table" then
+                        for nm, id in pairs(w.Animations) do
+                            local s = tostring(id)
+                            if s ~= "rbxassetid://0" and (nm:find("^Combo") or nm:find("^DashAttack") or nm == "Unsheathe" or nm == "Sheathe") then
+                                weaponAnimMap[s] = { weapon = w.Name, anim = nm }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+local function getWeaponMeta(name)
+    loadWeaponData()
+    return weaponMeta[name]
+end
+local function getWeaponAnim(id)
+    loadWeaponData()
+    return weaponAnimMap[id]
+end
+pcall(loadWeaponData)
+
+local WeaponRigManager = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("WeaponRigManager"))
+local skinCharConn = nil
+local skinWatchedChar = nil
+
+local replacingSkin = false
+local function applySkinOverride()
+    local ov = cfg.skinOverride
+    if not ov or ov == "None" or replacingSkin then
+        return
+    end
+    local weapon, skin = ov:match("^(.-)%s*|%s*(.+)$")
+    if not weapon then
+        return
+    end
+    local char = LP.Character
+    local rig = char and WeaponRigManager.GetWeaponRig and WeaponRigManager.GetWeaponRig(char)
+    if not rig or rig:GetAttribute("WeaponName") ~= weapon or rig:GetAttribute("SkinName") == skin then
+        return
+    end
+    if not WeaponRigManager.GetSkinRigTemplate(weapon, skin) then
+        return
+    end
+    if WC.IsAttacking() or WC.IsBlocking() or WC.IsDodging() then
+        return
+    end
+    replacingSkin = true
+    pcall(function()
+        rig:Destroy()
+        WeaponRigManager.EquipWeapon(char, weapon, skin)
+    end)
+    replacingSkin = false
+end
+
+local function watchSkinChar()
+    local char = LP.Character
+    if char == skinWatchedChar then
+        return
+    end
+    if skinCharConn then
+        pcall(function()
+            skinCharConn:Disconnect()
+        end)
+        skinCharConn = nil
+    end
+    skinWatchedChar = char
+    if char then
+        skinCharConn = char.ChildAdded:Connect(function(child)
+            if child:IsA("Model") and child:GetAttribute("IsWeapon") then
+                task.delay(0.15, applySkinOverride)
+            end
+        end)
+    end
+end
+
+local selfAnimConn = nil
+local selfAnimChar = nil
+local function watchSelfAnims()
+    local char = LP.Character
+    if char == selfAnimChar then
+        return
+    end
+    if selfAnimConn then
+        pcall(function()
+            selfAnimConn:Disconnect()
+        end)
+        selfAnimConn = nil
+    end
+    selfAnimChar = char
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local animator = hum and hum:FindFirstChildOfClass("Animator")
+    if not animator then
+        return
+    end
+    selfAnimConn = animator.AnimationPlayed:Connect(function(track)
+        if not cfg.fastDraw then
+            return
+        end
+        local anim = track.Animation
+        local info = anim and getWeaponAnim(tostring(anim.AnimationId))
+        if info and (info.anim == "Unsheathe" or info.anim == "Sheathe") then
+            pcall(function()
+                track:AdjustSpeed(cfgNum("drawSpeedMult"))
+            end)
+        end
+    end)
+end
+
+local windowCache = {}
+local function hitWindowFor(weapon, combo)
+    local key = tostring(weapon) .. "|" .. tostring(combo)
+    local cached = windowCache[key]
+    if cached then
+        return cached
+    end
+    local window = nil
+    if TimingCache and TimingCache.GetTiming then
+        local ok, t = pcall(TimingCache.GetTiming, weapon, "Combo" .. tostring(combo))
+        if ok and type(t) == "table" then
+            local hs, he = tonumber(t.hitStart), tonumber(t.hitEnd)
+            if hs and he and he > hs and he - hs < 0.8 then
+                window = he - hs
+            end
+        end
+    end
+    if window then
+        windowCache[key] = window
+        return window
+    end
+    return 0.2
+end
+
+local stats = getgenv().REMNANT_STATS
+if type(stats) ~= "table" then
+    stats = {}
+    getgenv().REMNANT_STATS = stats
+end
+stats.parries = tonumber(stats.parries) or 0
+stats.blocks = tonumber(stats.blocks) or 0
+stats.swings = tonumber(stats.swings) or 0
+stats.inCone = tonumber(stats.inCone) or 0
+stats.attempts = tonumber(stats.attempts) or 0
+stats.counters = tonumber(stats.counters) or 0
+
+local function aliveChar(char)
+    if not char or not char.Parent then
+        return nil
+    end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not hum or not root or hum.Health <= 0 then
+        return nil
+    end
+    return hum, root
+end
+
+local function getLocal()
+    local ch = LP.Character
+    local hum, root = aliveChar(ch)
+    if not hum then
+        return nil
+    end
+    return ch, root, hum
+end
+
+local function resolveChar(userId)
+    local plr = Players:GetPlayerByUserId(userId)
+    if plr then
+        return plr.Character
+    end
+    if AIRegistry.GetCharacterByUserId then
+        local c = AIRegistry.GetCharacterByUserId(userId)
+        if c and c.Parent then
+            return c
+        end
+    end
+    for _, m in ipairs(CollectionService:GetTagged("AICharacter")) do
+        if m:IsA("Model") and m:GetAttribute("AICharacterUserId") == userId then
+            return m
+        end
+    end
+    local horde = workspace:FindFirstChild("HordeZombies")
+    if horde then
+        for _, m in ipairs(horde:GetChildren()) do
+            if m:IsA("Model") and m:GetAttribute("AICharacterUserId") == userId then
+                return m
+            end
+        end
+    end
+    return nil
+end
+
+local function flatDir(vec, fallback)
+    local v = Vector3.new(vec.X, 0, vec.Z)
+    if v.Magnitude < 0.01 then
+        return fallback or Vector3.new(0, 0, -1)
+    end
+    return v.Unit
+end
+
+local function facingDir(root)
+    if cfg.useCharFacing then
+        return flatDir(root.CFrame.LookVector)
+    end
+    local cam = workspace.CurrentCamera
+    if cam then
+        return flatDir(cam.CFrame.LookVector)
+    end
+    return flatDir(root.CFrame.LookVector)
+end
+
+local farm = {
+    path = nil,
+    waypoints = {},
+    wpIndex = 1,
+    target = nil,
+    repathAt = 0,
+    endWaitUntil = 0,
+    endRetries = 0,
+    lastTryAt = 0,
+    lastPos = nil,
+    lastProgressAt = nil,
+    sprinting = false,
+    active = false,
+    moveDir = nil,
+    wantJump = false,
+    errAt = 0,
+    blacklist = setmetatable({}, { __mode = "k" }),
+}
+
+local function farmFragments()
+    local list = {}
+    local seen = {}
+    local map = workspace:FindFirstChild("Map")
+    local functionals = map and map:FindFirstChild("Functionals")
+    local folder = functionals and functionals:FindFirstChild("Fragments")
+    if folder then
+        for _, d in ipairs(folder:GetChildren()) do
+            if d:IsA("BasePart") and d.Transparency < 0.95 then
+                seen[d] = true
+                list[#list + 1] = d
+            end
+        end
+    end
+    for _, d in ipairs(CollectionService:GetTagged("RemnantScrapFragment")) do
+        if d:IsA("BasePart") and d:IsDescendantOf(workspace) and d.Transparency < 0.95 and not seen[d] then
+            seen[d] = true
+            list[#list + 1] = d
+        end
+    end
+    return list
+end
+
+local function farmStop(hum)
+    farm.path = nil
+    farm.waypoints = {}
+    farm.wpIndex = 1
+    farm.target = nil
+    farm.endRetries = 0
+    farm.endWaitUntil = 0
+    farm.moveDir = nil
+    if farm.sprinting then
+        farm.sprinting = false
+        if okMC then
+            pcall(MovementController.SetSprintHeld, false)
+        end
+    end
+    if hum then
+        pcall(function()
+            hum:Move(Vector3.zero, false)
+        end)
+    end
+end
+
+local function farmPick(root, now)
+    local best, bestDist
+    for _, part in ipairs(farmFragments()) do
+        local blockedUntil = farm.blacklist[part]
+        if not blockedUntil or now >= blockedUntil then
+            local d = (part.Position - root.Position).Magnitude
+            if not bestDist or d < bestDist then
+                best, bestDist = part, d
+            end
+        end
+    end
+    return best
+end
+
+local function farmCompute(root, targetPos)
+    if not farm.path then
+        farm.path = PathfindingService:CreatePath({
+            AgentRadius = 2,
+            AgentHeight = 5,
+            AgentCanJump = true,
+            WaypointSpacing = 4,
+        })
+    end
+    local ok = pcall(function()
+        farm.path:ComputeAsync(root.Position, targetPos)
+    end)
+    if ok and farm.path.Status == Enum.PathStatus.Success then
+        farm.waypoints = farm.path:GetWaypoints()
+        farm.wpIndex = 1
+        return true
+    end
+    return false
+end
+
+local function farmInteract(now)
+    if now - farm.lastTryAt < 0.35 then
+        return
+    end
+    farm.lastTryAt = now
+    if okFVC and type(FragmentVisual) == "table" and FragmentVisual.OnInteract then
+        pcall(FragmentVisual.OnInteract)
+    end
+end
+
+local function farmMove(root, pos)
+    local flat = Vector3.new(pos.X - root.Position.X, 0, pos.Z - root.Position.Z)
+    if flat.Magnitude > 0.05 then
+        farm.moveDir = flat.Unit
+    end
+end
+
+local HttpService = game:GetService("HttpService")
+local carriedFragments = 0
+local sellCooldownUntil = 0
+local lastCashOutAt = 0
+local lastCashOutId = nil
+local SharedRE = nil
+do
+    local shared = ReplicatedStorage:FindFirstChild("Shared")
+    local reMod = shared and shared:FindFirstChild("RemoteEvents")
+    if reMod then
+        local ok, re = pcall(require, reMod)
+        if ok and type(re) == "table" then
+            SharedRE = re
+        end
+    end
+end
+if SharedRE then
+    if SharedRE.RequestFragmentSync then
+        task.spawn(function()
+            local ok, res = pcall(function()
+                return SharedRE.RequestFragmentSync:InvokeServer()
+            end)
+            if ok and type(res) == "table" and type(res[LP]) == "number" then
+                carriedFragments = res[LP]
+            end
+        end)
+    end
+    if SharedRE.UpdateFragmentCount then
+        STATE.connect(SharedRE.UpdateFragmentCount.OnClientEvent, function(a1, a2)
+            if a1 == LP and type(a2) == "number" then
+                carriedFragments = a2
+            elseif type(a1) == "number" then
+                carriedFragments = a1
+            end
+        end)
+    end
+    if SharedRE.FragmentCashOutResponse then
+        STATE.connect(SharedRE.FragmentCashOutResponse.OnClientEvent, function(success, text, id)
+            if id ~= lastCashOutId then
+                return
+            end
+            lastCashOutId = nil
+            sellNowRequested = false
+            if success then
+                carriedFragments = 0
+                Library:Notify("Auto Sell: " .. tostring(text), 4)
+            else
+                local msg = tostring(text or "")
+                local rem = msg:match("%((%d+)s remaining%)")
+                if rem then
+                    sellCooldownUntil = os.clock() + (tonumber(rem) or 10) + 1
+                elseif msg:match("No fragments") then
+                    carriedFragments = 0
+                end
+                Library:Notify("Auto Sell: " .. msg, 4)
+            end
+        end)
+    end
+end
+
+local function findDealerPos()
+    local map = workspace:FindFirstChild("Map")
+    local extra = map and map:FindFirstChild("ExtraMap")
+    local sewer = extra and extra:FindFirstChild("Sewer")
+    local npc = sewer and sewer:FindFirstChild("ShopNPC")
+    if npc then
+        if npc:IsA("Model") then
+            return npc:GetPivot().Position
+        elseif npc:IsA("BasePart") then
+            return npc.Position
+        end
+    end
+    return Vector3.new(-236.35, -162.5, 1145.32)
+end
+
+local function tryCashOut(now)
+    if not SharedRE or not SharedRE.FragmentCashOutRequest then
+        return
+    end
+    if now - lastCashOutAt < 1.5 then
+        return
+    end
+    lastCashOutAt = now
+    lastCashOutId = HttpService:GenerateGUID(false)
+    pcall(function()
+        SharedRE.FragmentCashOutRequest:FireServer(lastCashOutId)
+    end)
+end
+
+local function nearestTaggedPart(tag, pos, blacklist, now)
+    local best, bestDist
+    for _, d in ipairs(CollectionService:GetTagged(tag)) do
+        if d:IsA("BasePart") and d:IsDescendantOf(workspace) then
+            local blockedUntil = blacklist and blacklist[d]
+            if not blockedUntil or now >= blockedUntil then
+                local dist = (d.Position - pos).Magnitude
+                if not bestDist or dist < bestDist then
+                    best, bestDist = d, dist
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function farmStep()
+    if not isCurrentRun() then
+        return
+    end
+    local _, root, hum = getLocal()
+    local now = os.clock()
+    local inSewer = okTC and type(TeleportController) == "table" and TeleportController.IsInZone and TeleportController.IsInZone("Sewer") or false
+    local wantSell = sellNowRequested or (cfg.autoSell and carriedFragments >= cfgNum("autoSellMin") and now >= sellCooldownUntil)
+    local wantExitSewer = (not wantSell) and cfg.autoFarm and inSewer
+    if not cfg.autoFarm and not wantSell then
+        if farm.active then
+            farm.active = false
+            farmStop(hum)
+        end
+        return
+    end
+    if not hum then
+        if farm.active then
+            farm.active = false
+            farmStop(nil)
+        end
+        return
+    end
+    farm.active = true
+    farm.moveDir = nil
+    if WC.IsDodging() then
+        return
+    end
+    
+    if WC.IsWeaponDrawn() and WC.CanSheathe then
+        local canSheathe = select(2, pcall(WC.CanSheathe))
+        if canSheathe then
+            pcall(WC.SheatheWeapon)
+        end
+    end
+    if okMC and MovementController.IsSprintEnabled() then
+        farm.sprinting = true
+        if not MovementController.IsSprintActive() then
+            pcall(MovementController.SetSprintHeld, true)
+        end
+    end
+    if WC.IsBlocking() then
+        return
+    end
+    local sewerZone = okTCfg and type(TeleportConfig) == "table" and TeleportConfig.Zones and TeleportConfig.Zones.Sewer
+    local entranceTag = (sewerZone and sewerZone.EntranceTag) or "Sewer_Entrance"
+    local exitTag = (sewerZone and sewerZone.ExitTag) or "Sewer_Exit"
+    local tpDist = (okTCfg and type(TeleportConfig) == "table" and TeleportConfig.PROXIMITY_DISTANCE) or 10
+
+    local mode = "FARM"
+    if wantSell then
+        mode = inSewer and "SELL_DEALER" or "ENTER_SEWER"
+    elseif wantExitSewer then
+        mode = "EXIT_SEWER"
+    end
+
+    local targetPos
+    local target = nil
+    if mode == "SELL_DEALER" then
+        targetPos = findDealerPos()
+        if farm.target ~= "DEALER" then
+            farm.target = "DEALER"
+            farm.path = nil
+            farm.waypoints = {}
+            farm.wpIndex = 1
+            farm.endRetries = 0
+            farm.endWaitUntil = 0
+            farm.lastPos = root.Position
+            farm.lastProgressAt = now
+        end
+    elseif mode == "ENTER_SEWER" or mode == "EXIT_SEWER" then
+        local tag = (mode == "ENTER_SEWER") and entranceTag or exitTag
+        local marker = (mode == "ENTER_SEWER") and "SEWER_IN" or "SEWER_OUT"
+        target = farm.tpTarget
+        if farm.target ~= marker or not target or not target.Parent then
+            target = nearestTaggedPart(tag, root.Position, farm.blacklist, now)
+            farm.tpTarget = target
+            farm.target = marker
+            farm.path = nil
+            farm.waypoints = {}
+            farm.wpIndex = 1
+            farm.endRetries = 0
+            farm.endWaitUntil = 0
+            farm.lastPos = root.Position
+            farm.lastProgressAt = now
+        end
+        if not target then
+            if mode == "ENTER_SEWER" then
+                sellCooldownUntil = now + 15
+                sellNowRequested = false
+                Library:Notify("Auto Sell: No manhole found nearby", 3)
+            end
+            return
+        end
+        targetPos = target.Position
+    else
+        target = farm.target
+        if target == "DEALER" or target == "SEWER_IN" or target == "SEWER_OUT" then
+            target = nil
+            farm.target = nil
+            farm.tpTarget = nil
+        end
+        if target and (not target.Parent or target.Transparency >= 0.95) then
+            target = nil
+            farm.target = nil
+            farm.endRetries = 0
+        end
+        if not target then
+            target = farmPick(root, now)
+            farm.target = target
+            farm.path = nil
+            farm.waypoints = {}
+            farm.wpIndex = 1
+            farm.endRetries = 0
+            farm.endWaitUntil = 0
+            farm.lastPos = root.Position
+            farm.lastProgressAt = now
+        end
+        if not target then
+            if farm.sprinting then
+                farm.sprinting = false
+                if okMC then
+                    pcall(MovementController.SetSprintHeld, false)
+                end
+            end
+            return
+        end
+        targetPos = target.Position
+    end
+    local dist = (targetPos - root.Position).Magnitude
+    if mode == "SELL_DEALER" then
+        if dist <= 12 then
+            tryCashOut(now)
+            return
+        end
+    elseif mode == "ENTER_SEWER" then
+        if dist <= tpDist then
+            if now - farm.lastTryAt >= 1.0 then
+                farm.lastTryAt = now
+                if okTC and TeleportController.RequestEnter then
+                    pcall(TeleportController.RequestEnter, "Sewer", target)
+                end
+            end
+            return
+        end
+    elseif mode == "EXIT_SEWER" then
+        if dist <= tpDist then
+            if now - farm.lastTryAt >= 1.0 then
+                farm.lastTryAt = now
+                if okTC and TeleportController.RequestExit then
+                    pcall(TeleportController.RequestExit, "Sewer")
+                end
+            end
+            return
+        end
+    elseif dist <= 7.6 then
+        farmInteract(now)
+        farmMove(root, targetPos)
+        return
+    end
+    if now < farm.endWaitUntil then
+        return
+    end
+    if (not farm.path) or now >= farm.repathAt then
+        local ok = farmCompute(root, targetPos)
+        farm.repathAt = os.clock() + 4
+        if not ok then
+            if mode == "SELL_DEALER" then
+                sellCooldownUntil = now + 15
+                sellNowRequested = false
+                Library:Notify("Auto Sell: No path to dealer, retrying in 15s", 3)
+            elseif target then
+                farm.blacklist[target] = now + 20
+            end
+            farm.target = nil
+            farm.tpTarget = nil
+            farm.path = nil
+            return
+        end
+        farm.endWaitUntil = 0
+        farm.lastPos = root.Position
+        farm.lastProgressAt = now
+    end
+    local moved = (root.Position - (farm.lastPos or root.Position)).Magnitude
+    if moved >= 1.5 then
+        farm.lastProgressAt = now
+        farm.lastPos = root.Position
+    elseif now - farm.lastProgressAt > 2.2 then
+        farm.lastProgressAt = now
+        farm.lastPos = root.Position
+        farm.path = nil
+        farm.wantJump = true
+        return
+    end
+    local wps = farm.waypoints
+    local idx = farm.wpIndex
+    while idx <= #wps do
+        local p = wps[idx].Position
+        local flat = Vector3.new(p.X - root.Position.X, 0, p.Z - root.Position.Z).Magnitude
+        if flat <= 2.5 and math.abs(p.Y - root.Position.Y) <= 4.5 then
+            idx = idx + 1
+        else
+            break
+        end
+    end
+    farm.wpIndex = idx
+    if idx > #wps then
+        if mode == "SELL_DEALER" then
+            if dist <= 12 then
+                tryCashOut(now)
+            else
+                farmMove(root, targetPos)
+            end
+            return
+        elseif mode == "ENTER_SEWER" then
+            if dist <= tpDist then
+                if now - farm.lastTryAt >= 1.0 then
+                    farm.lastTryAt = now
+                    if okTC and TeleportController.RequestEnter then
+                        pcall(TeleportController.RequestEnter, "Sewer", target)
+                    end
+                end
+            else
+                farmMove(root, targetPos)
+            end
+            return
+        elseif mode == "EXIT_SEWER" then
+            if dist <= tpDist then
+                if now - farm.lastTryAt >= 1.0 then
+                    farm.lastTryAt = now
+                    if okTC and TeleportController.RequestExit then
+                        pcall(TeleportController.RequestExit, "Sewer")
+                    end
+                end
+            else
+                farmMove(root, targetPos)
+            end
+            return
+        end
+        if dist <= 8 then
+            farmInteract(now)
+            farmMove(root, targetPos)
+            return
+        end
+        farm.endRetries = farm.endRetries + 1
+        if farm.endRetries >= 3 then
+            if wantSell then
+                sellCooldownUntil = now + 15
+                sellNowRequested = false
+            elseif target then
+                farm.blacklist[target] = now + 20
+            end
+            farm.target = nil
+            farm.path = nil
+            farm.endRetries = 0
+        else
+            farm.path = nil
+            farm.endWaitUntil = now + 0.5
+        end
+        return
+    end
+    local wp = wps[idx]
+    farmMove(root, wp.Position)
+    if wp.Action == Enum.PathWaypointAction.Jump then
+        farm.wantJump = true
+    end
+end
+
+STATE.connect(RunService.RenderStepped, function()
+    if not cfg.autoFarm or not isCurrentRun() then
+        return
+    end
+    local _, _, hum = getLocal()
+    if not hum then
+        return
+    end
+    if not farm.active then
+        return
+    end
+    if farm.moveDir then
+        hum:Move(farm.moveDir, false)
+    end
+    if farm.wantJump then
+        hum.Jump = true
+        farm.wantJump = false
+    end
+end)
+
+task.spawn(function()
+    while STATE.alive() and isCurrentRun() do
+        task.wait(0.1)
+        local ok, err = pcall(farmStep)
+        if not ok and os.clock() - farm.errAt > 4 then
+            farm.errAt = os.clock()
+            warn("[Remnant] farm error: " .. tostring(err))
+        end
+    end
+end)
+
+local swings = {}
+local pending = {}
+local enemyExhaustion = {}
+local blockOwned = false
+local blockHoldUntil = 0
+local deflectFlashUntil = 0
+local counterUntil = 0
+local counterNextTry = 0
+local nextFaceAt = 0
+
+local function releaseBlock()
+    if blockOwned then
+        blockOwned = false
+        pcall(WC.StopBlocking)
+    end
+end
+
+local function requestCounter()
+    if not isCurrentRun() then
+        return
+    end
+    if blockOwned then
+        releaseBlock()
+    end
+    local now = os.clock()
+    counterUntil = now + 1.5
+    counterNextTry = now + 0.05
+end
+
+local function doParry(rec, hold)
+    local now = os.clock()
+    if WC.IsBlocking() then
+        
+        if blockOwned then
+            blockHoldUntil = math.max(blockHoldUntil, now + hold)
+        end
+        return true
+    end
+    if not WC.IsWeaponDrawn() then
+        return false
+    end
+    if not WC.CanBlock() then
+        return false
+    end
+    stats.attempts = stats.attempts + 1
+    local ok = pcall(WC.StartBlocking, true)
+    if ok and WC.IsBlocking() then
+        rec.parried = true
+        blockOwned = true
+        blockHoldUntil = math.max(blockHoldUntil, now + hold)
+        return true
+    end
+    return false
+end
+
+local function facePosition(pos)
+    if not cfg.faceAttacker then
+        return
+    end
+    local _, myRoot = getLocal()
+    if not myRoot then
+        return
+    end
+    local delta = Vector3.new(pos.X - myRoot.Position.X, 0, pos.Z - myRoot.Position.Z)
+    if delta.Magnitude < 0.1 then
+        return
+    end
+    local dir = delta.Unit
+    if flatDir(myRoot.CFrame.LookVector):Dot(dir) > 0.35 then
+        return
+    end
+    local now = os.clock()
+    if now < nextFaceAt then
+        return
+    end
+    nextFaceAt = now + 0.1
+    pcall(function()
+        myRoot.CFrame = CFrame.lookAt(myRoot.Position, myRoot.Position + dir)
+    end)
+end
+
+local watchedAnims = {}
+local function watchAnims(char)
+    if watchedAnims[char] then
+        return
+    end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local animator = hum and hum:FindFirstChildOfClass("Animator")
+    if not animator then
+        return
+    end
+    watchedAnims[char] = animator.AnimationPlayed:Connect(function(track)
+        if not isCurrentRun() then
+            return
+        end
+        local anim = track.Animation
+        local aid = anim and tostring(anim.AnimationId)
+        if not aid then
+            return
+        end
+        if zombieAttackIds[aid] then
+            local _, myRoot = getLocal()
+            local aHum, aRoot = aliveChar(char)
+            if myRoot and aHum and aRoot and (aRoot.Position - myRoot.Position).Magnitude <= 15 then
+                local remaining = math.max(0, (track.Length or 1) - (track.TimePosition or 0))
+                local hold = math.min(2.0, remaining + 0.25)
+                local now = os.clock()
+                table.insert(pending, {
+                    userId = 0,
+                    char = char,
+                    root = aRoot,
+                    hum = aHum,
+                    weapon = "Zombie",
+                    parried = false,
+                    startTime = now,
+                    hold = hold,
+                    nextTry = now,
+                    endTime = now + hold + 0.4,
+                })
+            end
+            return
+        end
+        local info = getWeaponAnim(aid)
+        if not info then
+            return
+        end
+        if not cfg.autoParry or not info.anim:find("DashAttack") then
+            return
+        end
+        local _, myRoot = getLocal()
+        local aHum, aRoot = aliveChar(char)
+        if not myRoot or not aHum or not aRoot then
+            return
+        end
+        if (aRoot.Position - myRoot.Position).Magnitude > 30 then
+            return
+        end
+        local toMe = Vector3.new(myRoot.Position.X - aRoot.Position.X, 0, myRoot.Position.Z - aRoot.Position.Z)
+        if toMe.Magnitude > 0.1 and flatDir(aRoot.CFrame.LookVector):Dot(toMe.Unit) < -0.1 then
+            return
+        end
+        local hs, he = 0.5, 0.67
+        if TimingCache and TimingCache.GetTiming then
+            local ok, t = pcall(TimingCache.GetTiming, info.weapon, info.anim)
+            if ok and type(t) == "table" then
+                hs = tonumber(t.hitStart) or hs
+                he = tonumber(t.hitEnd) or he
+            end
+        end
+        local elapsed = track.TimePosition or 0
+        local delay = math.max(0, hs - elapsed - 0.06)
+        local window = math.max(0.1, he - hs)
+        local extra = cfgNum("holdExtraMs") / 1000
+        local now = os.clock()
+        table.insert(pending, {
+            userId = 0,
+            char = char,
+            root = aRoot,
+            hum = aHum,
+            weapon = info.weapon,
+            parried = false,
+            startTime = now,
+            hold = window + extra + 0.2,
+            nextTry = now + delay,
+            endTime = now + delay + window + 0.5,
+        })
+    end)
+end
+
+local function pruneWatchedAnims()
+    for char, conn in pairs(watchedAnims) do
+        if not char.Parent then
+            watchedAnims[char] = nil
+            pcall(function()
+                conn:Disconnect()
+            end)
+        end
+    end
+    for p in pairs(enemyExhaustion) do
+        if not p.Parent then
+            enemyExhaustion[p] = nil
+        end
+    end
+end
+
+local function onSwingStarted(userId, weaponName, attackIndex, a4)
+    if not STATE.alive() or not isCurrentRun() then
+        return
+    end
+    if type(userId) ~= "number" or type(weaponName) ~= "string" then
+        return
+    end
+    if userId == LP.UserId or a4 ~= nil then
+        return 
+    end
+    local myChar, myRoot, myHum = getLocal()
+    if not myChar or myHum.Health <= 0 then
+        return
+    end
+    stats.swings = stats.swings + 1
+
+    local char = resolveChar(userId)
+    local hum, root = aliveChar(char)
+    if not hum then
+        return
+    end
+    local hordeFolder = workspace:FindFirstChild("HordeZombies")
+    local isHorde = hordeFolder ~= nil and char:IsDescendantOf(hordeFolder)
+    local meta = getWeaponMeta(weaponName)
+    local isRanged = meta ~= nil and meta.ranged
+    local myPos = Vector3.new(myRoot.Position.X, 0, myRoot.Position.Z)
+    local tPos = Vector3.new(root.Position.X, 0, root.Position.Z)
+    local delta = tPos - myPos
+    local dist = delta.Magnitude
+    if dist < 0.01 then
+        return
+    end
+    local detectRange = cfgNum("range")
+    if meta then
+        detectRange = math.max(detectRange, meta.range + 4)
+    end
+    if isHorde then
+        detectRange = math.max(detectRange, 18)
+    end
+    if dist > detectRange then
+        return
+    end
+    local dir = delta / dist
+    if not isRanged and not isHorde then
+        local look = facingDir(myRoot)
+        local ang = math.deg(math.acos(math.clamp(look:Dot(dir), -1, 1)))
+        if ang > cfgNum("fov") * 0.5 then
+            return
+        end
+        if cfg.requireFacing then
+            local aLook = flatDir(root.CFrame.LookVector)
+            if aLook:Dot(-dir) < -0.1 then
+                return 
+            end
+        end
+    end
+    stats.inCone = stats.inCone + 1
+    facePosition(root.Position)
+
+    local window = hitWindowFor(weaponName, attackIndex)
+    local now = os.clock()
+    local rec = {
+        userId = userId,
+        char = char,
+        root = root,
+        hum = hum,
+        weapon = weaponName,
+        startTime = now,
+        hitTime = now + window,
+        endTime = now + window + 0.4,
+        parried = false,
+    }
+    table.insert(swings, rec)
+    if #swings > 24 then
+        table.remove(swings, 1)
+    end
+
+    if not cfg.autoParry then
+        return
+    end
+    local extra = cfgNum("holdExtraMs") / 1000
+    local reaction = math.max(0, cfgNum("reactionMs")) / 1000
+    local hold = math.max(0.06, window + extra + 0.08 - reaction)
+    if isRanged then
+        hold = math.max(hold, 1.0 + extra)
+    end
+    rec.hold = hold
+    rec.nextTry = now + reaction
+    rec.endTime = now + hold + 0.45
+    if reaction <= 0 and doParry(rec, hold) then
+        return
+    end
+    table.insert(pending, rec)
+end
+
+local DrawObjects = {}
+local function newObj(class)
+    local ok, d = pcall(Drawing.new, class)
+    if ok and d then
+        table.insert(DrawObjects, d)
+        return d
+    end
+    return nil
+end
+
+local COL = {
+    coneIdle = Color3.fromRGB(0, 200, 255),
+    coneArmed = Color3.fromRGB(80, 255, 170),
+    coneBlock = Color3.fromRGB(255, 230, 80),
+    coneDeflect = Color3.fromRGB(120, 255, 80),
+    atk = Color3.fromRGB(255, 70, 70),
+    atkSoon = Color3.fromRGB(255, 200, 60),
+    atkParried = Color3.fromRGB(120, 255, 120),
+    ai = Color3.fromRGB(255, 170, 70),
+    player = Color3.fromRGB(235, 235, 245),
+    hpGood = Color3.fromRGB(80, 255, 120),
+    hpMid = Color3.fromRGB(255, 210, 80),
+    hpLow = Color3.fromRGB(255, 80, 80),
+}
+local FONT = 2
+
+local function setLine(ln, from, to, visible, color, thickness, transparency)
+    if not ln then
+        return
+    end
+    ln.From = from
+    ln.To = to
+    ln.Visible = visible
+    ln.Color = color
+    ln.Thickness = thickness
+    ln.Transparency = transparency or 1
+end
+
+local ARC_SEG = 28
+local cone = { edgeL = newObj("Line"), edgeR = newObj("Line"), arc = {}, hidden = false }
+for i = 1, ARC_SEG do
+    cone.arc[i] = newObj("Line")
+end
+
+local MAX_ATK = 10
+local atkPool = {}
+for i = 1, MAX_ATK do
+    local slot = {
+        line = newObj("Line"),
+        a1 = newObj("Line"),
+        a2 = newObj("Line"),
+        ring = newObj("Circle"),
+        text = newObj("Text"),
+    }
+    if slot.text then
+        slot.text.Size = 14
+        slot.text.Center = true
+        slot.text.Outline = true
+        slot.text.OutlineColor = Color3.new(0, 0, 0)
+        slot.text.Font = FONT
+        slot.text.Visible = false
+    end
+    if slot.ring then
+        slot.ring.Filled = false
+        slot.ring.Visible = false
+    end
+    atkPool[i] = slot
+end
+
+local centerLabel = newObj("Text")
+if centerLabel then
+    centerLabel.Size = 28
+    centerLabel.Center = true
+    centerLabel.Outline = true
+    centerLabel.OutlineColor = Color3.new(0, 0, 0)
+    centerLabel.Font = FONT
+    centerLabel.Color = COL.coneDeflect
+    centerLabel.Text = "PARRY!"
+    centerLabel.Visible = false
+end
+
+local MAX_OPP = 24
+local guardPool = {}
+for i = 1, MAX_OPP do
+    local slot = {
+        bg = newObj("Square"),
+        fill = newObj("Square"),
+        text = newObj("Text"),
+    }
+    if slot.bg then
+        slot.bg.Filled = true
+        slot.bg.Color = Color3.new(0, 0, 0)
+        slot.bg.Transparency = 0.45
+        slot.bg.Visible = false
+    end
+    if slot.fill then
+        slot.fill.Filled = true
+        slot.fill.Visible = false
+    end
+    if slot.text then
+        slot.text.Size = 13
+        slot.text.Center = true
+        slot.text.Outline = true
+        slot.text.OutlineColor = Color3.new(0, 0, 0)
+        slot.text.Font = FONT
+        slot.text.Visible = false
+    end
+    guardPool[i] = slot
+end
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.IgnoreWater = true
+
+local nextRayFilterAt = 0
+local function refreshRayFilter(now)
+    if now and now < nextRayFilterAt then
+        return
+    end
+    nextRayFilterAt = (now or os.clock()) + 0.5
+    local list = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p.Character then
+            table.insert(list, p.Character)
+        end
+    end
+    for _, c in ipairs(CollectionService:GetTagged("AICharacter")) do
+        table.insert(list, c)
+    end
+    local myChar = LP.Character
+    if myChar then
+        table.insert(list, myChar)
+    end
+    rayParams.FilterDescendantsInstances = list
+end
+
+local function groundAt(x, z, refY)
+    local res = workspace:Raycast(Vector3.new(x, refY, z), Vector3.new(0, -80, 0), rayParams)
+    if res then
+        return res.Position.Y
+    end
+    return refY - 3
+end
+
+local function hideCone()
+    if cone.hidden then
+        return
+    end
+    cone.hidden = true
+    if cone.edgeL then
+        cone.edgeL.Visible = false
+    end
+    if cone.edgeR then
+        cone.edgeR.Visible = false
+    end
+    for i = 1, ARC_SEG do
+        if cone.arc[i] then
+            cone.arc[i].Visible = false
+        end
+    end
+end
+
+local function updateCone(now, cam, myChar, myRoot)
+    if not cfg.showCone or not myChar or not myRoot then
+        hideCone()
+        return
+    end
+    cone.hidden = false
+    local radius = cfgNum("range")
+    local half = math.rad(cfgNum("fov") * 0.5)
+    local look = facingDir(myRoot)
+    local center = myRoot.Position
+    local px, pz, cy = center.X, center.Z, center.Y
+    local py = groundAt(px, pz, cy + 2) + 0.08
+    local basePos = Vector3.new(px, py, pz)
+    local baseS = Vector2.new(0, 0)
+    local bV = cam:WorldToViewportPoint(basePos)
+    baseS = Vector2.new(bV.X, bV.Y)
+    local baseOn = bV.Z > 0
+
+    local col, thick
+    if now < deflectFlashUntil then
+        col, thick = COL.coneDeflect, 4
+    elseif WC.IsBlocking() then
+        col, thick = COL.coneBlock, 3.5
+    elseif cfg.autoParry then
+        col, thick = COL.coneArmed, 2.5
+    else
+        col, thick = COL.coneIdle, 2.5
+    end
+
+    local prevS, prevOn = nil, false
+    local firstS, firstOn = nil, false
+    local lastS, lastOn = nil, false
+    for i = 0, ARC_SEG do
+        local a = -half + (2 * half) * (i / ARC_SEG)
+        local ca, sa = math.cos(a), math.sin(a)
+        local dx = look.X * ca + look.Z * sa
+        local dz = -look.X * sa + look.Z * ca
+        local wx, wz = px + dx * radius, pz + dz * radius
+        local sV = cam:WorldToViewportPoint(Vector3.new(wx, py, wz))
+        local s = Vector2.new(sV.X, sV.Y)
+        local on = sV.Z > 0
+        if i == 0 then
+            firstS, firstOn = s, on
+        end
+        if i == ARC_SEG then
+            lastS, lastOn = s, on
+        end
+        if i > 0 then
+            setLine(cone.arc[i], prevS, s, prevOn and on, col, thick, 1)
+        end
+        prevS, prevOn = s, on
+    end
+    setLine(cone.edgeL, baseS, firstS, baseOn and firstOn, col, thick, 1)
+    setLine(cone.edgeR, baseS, lastS, baseOn and lastOn, col, thick, 1)
+end
+
+local function updateAttacks(now, cam, myBase)
+    local used = 0
+    if cfg.showAttacks and myBase then
+        local bV = cam:WorldToViewportPoint(myBase)
+        local bS = Vector2.new(bV.X, bV.Y)
+        for i = 1, #swings do
+            if used >= MAX_ATK then
+                break
+            end
+            local rec = swings[i]
+            if rec.root and rec.root.Parent and rec.hum and rec.hum.Health > 0 then
+                used = used + 1
+                local slot = atkPool[used]
+                local rp = rec.root.Position
+                local gy = groundAt(rp.X, rp.Z, rp.Y + 1)
+                local aV = cam:WorldToViewportPoint(Vector3.new(rp.X, gy + 0.08, rp.Z))
+                local aS = Vector2.new(aV.X, aV.Y)
+                local on = aV.Z > 0 and bV.Z > 0
+                local remain = rec.hitTime - now
+                local col = COL.atk
+                if rec.parried then
+                    col = COL.atkParried
+                elseif remain <= 0.14 then
+                    col = COL.atkSoon
+                end
+                setLine(slot.line, aS, bS, on, col, 2, 1)
+                local vx, vy = bS.X - aS.X, bS.Y - aS.Y
+                local len = math.sqrt(vx * vx + vy * vy)
+                if len > 1 and on then
+                    vx, vy = vx / len, vy / len
+                    local bx, by = bS.X - vx * 18, bS.Y - vy * 18
+                    setLine(slot.a1, bS, Vector2.new(bx - vy * 8, by + vx * 8), true, col, 2, 1)
+                    setLine(slot.a2, bS, Vector2.new(bx + vy * 8, by - vx * 8), true, col, 2, 1)
+                else
+                    if slot.a1 then
+                        slot.a1.Visible = false
+                    end
+                    if slot.a2 then
+                        slot.a2.Visible = false
+                    end
+                end
+                if slot.ring then
+                    slot.ring.Position = aS
+                    slot.ring.Radius = 9
+                    slot.ring.Color = col
+                    slot.ring.Thickness = 1.5
+                    slot.ring.Visible = aV.Z > 0
+                end
+                if slot.text then
+                    local hV = cam:WorldToViewportPoint(rp + Vector3.new(0, 3.3, 0))
+                    slot.text.Position = Vector2.new(hV.X, hV.Y)
+                    slot.text.Text = string.format("%s  %.2fs", rec.weapon, math.max(0, remain))
+                    slot.text.Color = col
+                    slot.text.Visible = hV.Z > 0
+                end
+            end
+        end
+    end
+    for i = used + 1, MAX_ATK do
+        local slot = atkPool[i]
+        if slot.line then
+            slot.line.Visible = false
+        end
+        if slot.a1 then
+            slot.a1.Visible = false
+        end
+        if slot.a2 then
+            slot.a2.Visible = false
+        end
+        if slot.ring then
+            slot.ring.Visible = false
+        end
+        if slot.text then
+            slot.text.Visible = false
+        end
+    end
+end
+
+local CHAM_STYLE = {
+    player = { fill = Color3.fromRGB(0, 255, 0), outline = Color3.fromRGB(0, 160, 0) },
+    ai = { fill = Color3.fromRGB(255, 255, 0), outline = Color3.fromRGB(170, 150, 0) },
+    item = { fill = Color3.fromRGB(255, 60, 60), outline = Color3.fromRGB(200, 0, 0) },
+    zombie = { fill = Color3.fromRGB(255, 0, 170), outline = Color3.fromRGB(170, 0, 110) },
+}
+local ITEM_TAGS = { "RemnantScrapFragment", "LoreZoom_Collect", "SanctuaryItems" }
+local chams = {}
+local nextChamsAt = 0
+
+if workspace.CurrentCamera then
+    for _, c in ipairs(workspace.CurrentCamera:GetChildren()) do
+        if c.Name == "REMNANT_CHAMS" then
+            c:Destroy()
+        end
+    end
+end
+
+local function chamFor(adornee)
+    local h = chams[adornee]
+    if h and h.Parent then
+        return h
+    end
+    h = Instance.new("Highlight")
+    h.Name = "REMNANT_CHAMS"
+    h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    h.Adornee = adornee
+    h.Parent = workspace.CurrentCamera
+    chams[adornee] = h
+    return h
+end
+
+local espItemList = {}
+local trackedWorldItems = {}
+
+local function trackWorldItem(d)
+    if d:IsA("Tool") or d:IsA("ProximityPrompt") or d:IsA("ClickDetector") then
+        trackedWorldItems[d] = true
+    end
+end
+
+for _, d in ipairs(workspace:GetDescendants()) do
+    trackWorldItem(d)
+end
+STATE.connect(workspace.DescendantAdded, trackWorldItem)
+STATE.connect(workspace.DescendantRemoving, function(d)
+    trackedWorldItems[d] = nil
+end)
+
+local function resolveItemPart(adornee)
+    if adornee:IsA("BasePart") then
+        return adornee
+    elseif adornee:IsA("Model") then
+        return adornee.PrimaryPart or adornee:FindFirstChildWhichIsA("BasePart")
+    elseif adornee:IsA("Tool") then
+        return adornee:FindFirstChild("Handle") or adornee:FindFirstChildWhichIsA("BasePart")
+    end
+    return nil
+end
+
+local function updateChams(myRoot)
+    if not isCurrentRun() then
+        return
+    end
+    local now = os.clock()
+    if now < nextChamsAt then
+        return
+    end
+    nextChamsAt = now + 0.35
+    local keep = {}
+    if myRoot then
+        local myPos = myRoot.Position
+        local maxDist = cfgNum("espDist")
+        if cfg.espPlayers then
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p ~= LP and p.Character then
+                    local hum, root = aliveChar(p.Character)
+                    if hum and root and (root.Position - myPos).Magnitude <= maxDist then
+                        keep[p.Character] = "player"
+                    end
+                end
+            end
+        end
+        if cfg.espBots then
+            for _, c in ipairs(CollectionService:GetTagged("AICharacter")) do
+                if c:IsA("Model") then
+                    local hum, root = aliveChar(c)
+                    if hum and root and (root.Position - myPos).Magnitude <= maxDist then
+                        keep[c] = "ai"
+                    end
+                end
+            end
+        end
+        if cfg.espItems then
+            for _, tag in ipairs(ITEM_TAGS) do
+                for _, d in ipairs(CollectionService:GetTagged(tag)) do
+                    if (d:IsA("BasePart") or d:IsA("Model")) and d:IsDescendantOf(workspace) then
+                        keep[d] = "item"
+                    end
+                end
+            end
+            local mapFolder = workspace:FindFirstChild("Map")
+            local funcFolder = mapFolder and mapFolder:FindFirstChild("Functionals")
+            local fragFolder = funcFolder and funcFolder:FindFirstChild("Fragments")
+            if fragFolder then
+                for _, d in ipairs(fragFolder:GetChildren()) do
+                    if d:IsA("BasePart") or d:IsA("Model") then
+                        keep[d] = "item"
+                    end
+                end
+            end
+            for d in pairs(trackedWorldItems) do
+                if not d.Parent then
+                    trackedWorldItems[d] = nil
+                elseif d:IsA("Tool") and not Players:GetPlayerFromCharacter(d.Parent) and not CollectionService:HasTag(d.Parent, "AICharacter") then
+                    keep[d] = "item"
+                elseif (d:IsA("ProximityPrompt") and d.Enabled) or d:IsA("ClickDetector") then
+                    local p = d.Parent
+                    if p and (p:IsA("BasePart") or p:IsA("Model")) and not Players:GetPlayerFromCharacter(p) and not Players:GetPlayerFromCharacter(p.Parent) and not CollectionService:HasTag(p, "AICharacter") and not CollectionService:HasTag(p.Parent, "AICharacter") then
+                        keep[p] = "item"
+                    end
+                end
+            end
+        end
+        if cfg.espZombies then
+            local horde = workspace:FindFirstChild("HordeZombies")
+            if horde then
+                for _, m in ipairs(horde:GetChildren()) do
+                    if m:IsA("Model") then
+                        keep[m] = "zombie"
+                    end
+                end
+            end
+        end
+    end
+    local newItems = {}
+    local fill = 1 - math.clamp(cfgNum("espFill"), 0, 100) / 100
+    local cam = workspace.CurrentCamera
+    for adornee, kind in pairs(keep) do
+        if kind == "item" then
+            local part = resolveItemPart(adornee)
+            table.insert(newItems, { obj = adornee, part = part, name = adornee.Name })
+        end
+        local h = chamFor(adornee)
+        local st = CHAM_STYLE[kind]
+        if h.Parent ~= cam then
+            h.Parent = cam
+        end
+        h.FillColor = st.fill
+        h.OutlineColor = st.outline
+        h.FillTransparency = fill
+        h.OutlineTransparency = 0
+        h.Enabled = true
+    end
+    local drop = {}
+    for adornee, h in pairs(chams) do
+        if not keep[adornee] or not adornee.Parent then
+            table.insert(drop, adornee)
+        end
+    end
+    for _, adornee in ipairs(drop) do
+        local h = chams[adornee]
+        chams[adornee] = nil
+        pcall(function()
+            h:Destroy()
+        end)
+    end
+    espItemList = newItems
+end
+
+local itemLabelPool = {}
+local MAX_ITEM_LABELS = 60
+
+local function getItemLabel(idx)
+    local lbl = itemLabelPool[idx]
+    if not lbl then
+        lbl = newObj("Text")
+        if lbl then
+            lbl.Size = 13
+            lbl.Center = true
+            lbl.Outline = true
+            lbl.Font = FONT
+            lbl.Color = Color3.fromRGB(255, 80, 80)
+            lbl.Visible = false
+        end
+        itemLabelPool[idx] = lbl
+    end
+    return lbl
+end
+
+local function updateItemLabels(cam, myRoot)
+    local used = 0
+    if cfg.espItems and cfg.espItemNames and cam then
+        local myPos = myRoot and myRoot.Position
+        for _, item in ipairs(espItemList) do
+            if used >= MAX_ITEM_LABELS then
+                break
+            end
+            local obj = item.obj
+            local part = item.part
+            if obj.Parent then
+                local pos = (part and part.Parent and part.Position) or (obj:IsA("Model") and obj:GetPivot().Position)
+                if pos then
+                    local v = cam:WorldToViewportPoint(pos + Vector3.new(0, 1.5, 0))
+                    if v.Z > 0 then
+                        used = used + 1
+                        local lbl = getItemLabel(used)
+                        if lbl then
+                            local dist = myPos and math.floor((pos - myPos).Magnitude + 0.5) or 0
+                            lbl.Text = string.format("%s (%dm)", item.name, dist)
+                            lbl.Position = Vector2.new(v.X, v.Y)
+                            lbl.Visible = true
+                        end
+                    end
+                end
+            end
+        end
+    end
+    for i = used + 1, #itemLabelPool do
+        local lbl = itemLabelPool[i]
+        if lbl then
+            lbl.Visible = false
+        end
+    end
+end
+
+local function updateOppStatus(cam, myRoot)
+    local used = 0
+    if cfg.espStatus and myRoot then
+        local maxDist = cfgNum("espDist")
+        for p, info in pairs(enemyExhaustion) do
+            local char = info.char
+            if char and char.Parent and used < MAX_OPP and info.value > 0 then
+                local hum, root = aliveChar(char)
+                if hum and (root.Position - myRoot.Position).Magnitude <= maxDist then
+                    local v = cam:WorldToViewportPoint(root.Position + Vector3.new(0, 3.2, 0))
+                    if v.Z > 0 then
+                        used = used + 1
+                        local slot = guardPool[used]
+                        local pct = math.clamp(info.value / MAX_EXHAUSTION, 0, 1)
+                        local w, h = 64, 6
+                        local x, y = v.X - w * 0.5, v.Y - h * 0.5
+                        local col = Color3.fromRGB(80, 255, 80):Lerp(Color3.fromRGB(255, 70, 70), pct)
+                        if slot.bg then
+                            slot.bg.Position = Vector2.new(x - 1, y - 1)
+                            slot.bg.Size = Vector2.new(w + 2, h + 2)
+                            slot.bg.Visible = true
+                        end
+                        if slot.fill then
+                            slot.fill.Position = Vector2.new(x, y + h - h * pct)
+                            slot.fill.Size = Vector2.new(w * pct, h * pct)
+                            slot.fill.Color = col
+                            slot.fill.Visible = pct > 0
+                        end
+                        if slot.text then
+                            slot.text.Position = Vector2.new(v.X, y - 16)
+                            slot.text.Text = if pct >= 1 then "GUARD BROKEN" else string.format("GUARD %d", math.floor(info.value + 0.5))
+                            slot.text.Color = col
+                            slot.text.Visible = true
+                        end
+                    end
+                end
+            end
+        end
+    end
+    for i = used + 1, MAX_OPP do
+        local slot = guardPool[i]
+        if slot.bg then
+            slot.bg.Visible = false
+        end
+        if slot.fill then
+            slot.fill.Visible = false
+        end
+        if slot.text then
+            slot.text.Visible = false
+        end
+    end
+end
+
+local function updateCenterLabel(cam, now)
+    if not centerLabel then
+        return
+    end
+    if now < deflectFlashUntil then
+        local vp = cam.ViewportSize
+        centerLabel.Position = Vector2.new(vp.X * 0.5, vp.Y * 0.5 - 90)
+        centerLabel.Visible = true
+    else
+        centerLabel.Visible = false
+    end
+end
+
+local function updateStatus()
+    local lbl = (Library.Labels and Library.Labels.StatusLabel) or Options.StatusLabel
+    if not lbl or not lbl.SetText then
+        return
+    end
+    local weapon = WC.GetCurrentWeapon()
+    local wname = weapon and weapon.Name or "-"
+    local state = "-"
+    if WC.IsBlocking() then
+        state = "BLOCKING"
+    elseif WC.IsAttacking() then
+        state = "ATTACKING"
+    elseif WC.IsWeaponDrawn() then
+        state = "READY"
+    else
+        state = "SHEATHED"
+    end
+    local hum = aliveChar(LP.Character)
+    local hp = hum and math.floor(hum.Health + 0.5) or 0
+    local ping = LP:GetAttribute("Ping")
+    local text = string.format(
+        "Weapon: %s  |  State: %s\nHP: %d  |  Ping: %s ms\nDeflects: %d  |  Counters: %d  |  Blocks: %d\nSwings: %d (in cone: %d)  |  Block fires: %d",
+        wname,
+        state,
+        hp,
+        tostring(ping or "?"),
+        stats.parries,
+        stats.counters,
+        stats.blocks,
+        stats.swings,
+        stats.inCone,
+        stats.attempts
+    )
+    pcall(lbl.SetText, lbl, text)
+end
+
+local lastSlow = 0
+local renderErrAt = 0
+
+local function renderAll()
+    if not STATE.alive() or not isCurrentRun() then
+        return
+    end
+    local cam = workspace.CurrentCamera
+    if not cam then
+        return
+    end
+    local now = os.clock()
+    refreshRayFilter(now)
+    local myChar, myRoot = getLocal()
+    local myBase = nil
+    if myRoot then
+        local gy = groundAt(myRoot.Position.X, myRoot.Position.Z, myRoot.Position.Y + 2) + 0.08
+        myBase = Vector3.new(myRoot.Position.X, gy, myRoot.Position.Z)
+    end
+    updateCone(now, cam, myChar, myRoot)
+    updateAttacks(now, cam, myBase)
+    updateChams(myRoot)
+    updateOppStatus(cam, myRoot)
+    updateItemLabels(cam, myRoot)
+    updateCenterLabel(cam, now)
+end
+
+local function heartbeat()
+    if not STATE.alive() or not isCurrentRun() then
+        return
+    end
+    local now = os.clock()
+    if counterUntil > 0 then
+        if not cfg.autoCounter or now > counterUntil then
+            counterUntil = 0
+        elseif now >= counterNextTry and not WC.IsBlocking() then
+            if WC.IsAttacking() then
+                counterUntil = 0
+            elseif not WC.IsWeaponDrawn() or WC.IsDodging() or not WC.CanAttack() then
+                counterNextTry = now + 0.05
+            else
+                local gen = WC.BeginAttackIntent()
+                local ok = pcall(WC.RequestAttack, { pressedAt = tick(), generation = gen })
+                if ok and WC.IsAttacking() then
+                    stats.counters = stats.counters + 1
+                    counterUntil = 0
+                else
+                    counterNextTry = now + 0.08
+                end
+            end
+        end
+    end
+    for i = #pending, 1, -1 do
+        local rec = pending[i]
+        if not cfg.autoParry or now > rec.endTime or not rec.root.Parent or rec.hum.Health <= 0 then
+            table.remove(pending, i)
+        elseif now >= rec.nextTry then
+            rec.tries = (rec.tries or 0) + 1
+            if rec.tries > 6 then
+                table.remove(pending, i)
+            else
+                facePosition(rec.root.Position)
+                if doParry(rec, rec.hold) then
+                    table.remove(pending, i)
+                else
+                    rec.nextTry = now + 0.06
+                end
+            end
+        end
+    end
+    if blockOwned then
+        for i = #swings, 1, -1 do
+            local rec = swings[i]
+            if now - (rec.startTime or 0) <= 0.45 and rec.root and rec.root.Parent then
+                facePosition(rec.root.Position)
+                break
+            end
+        end
+    end
+    if blockOwned then
+        local ok, blocking = pcall(WC.IsBlocking)
+        if not ok or not blocking then
+            blockOwned = false
+        elseif now >= blockHoldUntil then
+            blockOwned = false
+            pcall(WC.StopBlocking)
+        end
+    end
+    for i = #swings, 1, -1 do
+        if swings[i].endTime < now then
+            table.remove(swings, i)
+        end
+    end
+    if now - lastSlow >= 0.25 then
+        lastSlow = now
+        updateStatus()
+        pruneWatchedAnims()
+        watchSkinChar()
+        watchSelfAnims()
+        if cfg.skinOverride ~= "None" then
+            applySkinOverride()
+        end
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LP and p.Character then
+                watchAnims(p.Character)
+            end
+        end
+        for _, c in ipairs(CollectionService:GetTagged("AICharacter")) do
+            watchAnims(c)
+        end
+        local horde = workspace:FindFirstChild("HordeZombies")
+        if horde then
+            for _, m in ipairs(horde:GetChildren()) do
+                if m:IsA("Model") then
+                    watchAnims(m)
+                end
+            end
+        end
+    end
+end
+
+do
+    local okSW, SwingWatcher = pcall(require, Controllers:WaitForChild("SwingWatcher"))
+    if okSW and type(SwingWatcher) == "table" then
+        if type(SwingWatcher.Start) == "function" then
+            pcall(SwingWatcher.Start)
+        end
+        
+        local function swToArgs(obj)
+            if type(obj) ~= "table" then
+                return nil
+            end
+            local userId, weaponName = obj.userId, obj.weaponName
+            if type(userId) ~= "number" or type(weaponName) ~= "string" then
+                return nil
+            end
+            local attackIndex = type(obj.combo) == "number" and obj.combo or nil
+            return userId, weaponName, attackIndex, nil
+        end
+        if type(SwingWatcher.Subscribe) == "function" then
+            SwingWatcher.Subscribe({
+                HitStart = function(obj, skipped)
+                    local userId, weaponName, attackIndex, a4 = swToArgs(obj)
+                    if userId then
+                        if type(skipped) ~= "boolean" then
+                            a4 = skipped
+                        end
+                        onSwingStarted(userId, weaponName, attackIndex, a4)
+                    end
+                end,
+            })
+        end
+    end
+end
+if SwingStarted then
+    STATE.connect(SwingStarted.OnClientEvent, onSwingStarted)
+end
+if DeflectSuccess then
+    STATE.connect(DeflectSuccess.OnClientEvent, function(a1, a2)
+        if a2 and a2 ~= LP.Character then
+            return
+        end
+        stats.parries = stats.parries + 1
+        deflectFlashUntil = os.clock() + 0.45
+        if cfg.autoCounter then
+            requestCounter()
+        end
+    end)
+end
+if BlockImpact then
+    STATE.connect(BlockImpact.OnClientEvent, function()
+        stats.blocks = stats.blocks + 1
+    end)
+end
+if EnemyExhaustion then
+    STATE.connect(EnemyExhaustion.OnClientEvent, function(p, val, char)
+        if typeof(p) == "Instance" and p:IsA("Player") and p ~= LP then
+            enemyExhaustion[p] = {
+                value = tonumber(val) or 0,
+                char = (typeof(char) == "Instance" and char) or p.Character,
+            }
+        end
+    end)
+end
+STATE.connect(RunService.Heartbeat, heartbeat)
+STATE.connect(RunService.RenderStepped, function()
+    local ok, err = pcall(renderAll)
+    if not ok and os.clock() - renderErrAt > 4 then
+        renderErrAt = os.clock()
+        warn("[Remnant] draw error: " .. tostring(err))
+    end
+end)
+
+STATE.onCleanup(function()
+    releaseBlock()
+    for _, h in pairs(chams) do
+        pcall(function()
+            h:Destroy()
+        end)
+    end
+    for _, conn in pairs(watchedAnims) do
+        pcall(function()
+            conn:Disconnect()
+        end)
+    end
+    if skinCharConn then
+        pcall(function()
+            skinCharConn:Disconnect()
+        end)
+    end
+    if selfAnimConn then
+        pcall(function()
+            selfAnimConn:Disconnect()
+        end)
+    end
+    for _, d in ipairs(DrawObjects) do
+        pcall(function()
+            d:Remove()
+        end)
+    end
+    pcall(function()
+        Library:Unload()
+    end)
+    pcall(function()
+        if Library.ScreenGui then
+            Library.ScreenGui:Destroy()
+        end
+    end)
+end)
